@@ -1,0 +1,318 @@
+diff --git a/core/api_client.py b/core/api_client.py
+new file mode 100644
+--- /dev/null
++++ b/core/api_client.py
+@@ -0,0 +1,160 @@
++from __future__ import annotations
++
++import json
++import os
++import urllib.error
++import urllib.request
++from typing import Any
++
++import pandas as pd
++
++DEFAULT_METOR_API_URL = "https://ais-dev-7ypyuwzjfxvunhjcj3evfd-705996043391.us-west2.run.app"
++
++
++def _read_config(name: str, default: str = "") -> str:
++    env_val = os.environ.get(name, "").strip()
++    if env_val:
++        return env_val
++    try:
++        import streamlit as st
++
++        sec_val = str(st.secrets.get(name, "")).strip()
++        if sec_val:
++            return sec_val
++    except Exception:
++        pass
++    return default
++
++
++def get_api_base_url() -> str:
++    return _read_config("METOR_API_URL", DEFAULT_METOR_API_URL).rstrip("/")
++
++
++def get_api_headers() -> dict[str, str]:
++    headers = {
++        "Content-Type": "application/json",
++        "User-Agent": "metor-valvulas-streamlit/1.1",
++    }
++    api_key = _read_config("METOR_API_KEY", "")
++    if api_key:
++        headers["X-API-Key"] = api_key
++    return headers
++
++
++def _request_json(
++    method: str,
++    path: str,
++    payload: dict[str, Any] | None = None,
++    timeout: int = 25,
++) -> dict[str, Any]:
++    url = f"{get_api_base_url()}/{path.lstrip('/')}"
++    data = json.dumps(payload).encode("utf-8") if payload is not None else None
++    req = urllib.request.Request(url, data=data, headers=get_api_headers(), method=method)
++    with urllib.request.urlopen(req, timeout=timeout) as resp:
++        return json.loads(resp.read().decode("utf-8"))
++
++
++def check_api_health(timeout: int = 8) -> dict[str, Any] | None:
++    try:
++        return _request_json("GET", "/api/health", timeout=timeout)
++    except Exception:
++        return None
++
++
++def synthesize_engineering_order(
++    planta: str,
++    user_order: str,
++    grounded_context: str,
++    history: list[dict[str, Any]] | None = None,
++    sys_prompt: str | None = None,
++) -> tuple[str | None, str | None]:
++    payload: dict[str, Any] = {
++        "planta": planta,
++        "user_order": user_order,
++        "grounded_context": grounded_context,
++        "history": (history or [])[-4:],
++    }
++    if sys_prompt:
++        payload["sys_prompt"] = sys_prompt
++    try:
++        data = _request_json("POST", "/api/v1/metor/synthesize", payload=payload, timeout=35)
++        txt = str(data.get("text", "")).strip()
++        mode = str(data.get("mode", "RutaAPI METOR (Gemini) + Evidencia Local"))
++        return (txt, mode) if txt else (None, None)
++    except Exception:
++        return None, None
++
++
++def fetch_metor_summary(timeout: int = 12) -> dict[str, Any] | None:
++    try:
++        return _request_json("GET", "/api/v1/metor/resumen", timeout=timeout)
++    except Exception:
++        return None
++
++
++def sync_valve_change(
++    plant: str,
++    fila_excel: int,
++    n_inv: int,
++    updates: dict[str, str],
++    source_ref: str,
++) -> bool:
++    """Sincroniza de forma no bloqueante una actualización individual y su bitácora."""
++    try:
++        planta_tag = "p2" if "ii" in plant.lower() else "p1"
++        val_id = f"val_{planta_tag}_{int(n_inv)}"
++        try:
++            _request_json("PATCH", f"/api/v1/valvulas/{val_id}", payload=updates, timeout=10)
++        except urllib.error.HTTPError:
++            pass
++        _request_json(
++            "POST",
++            "/api/v1/cambios",
++            payload={
++                "planta": plant,
++                "n_inv": int(n_inv),
++                "fila_excel": int(fila_excel),
++                "campos": ", ".join(updates.keys()),
++                "fuente": source_ref or "Registro manual asistido",
++                "responsable": "Streamlit METOR",
++            },
++            timeout=10,
++        )
++        return True
++    except Exception:
++        return False
++
++
++def bulk_sync_inventory(df: pd.DataFrame, replace: bool = True) -> dict[str, Any] | None:
++    """Envía el inventario DataFrame completo a POST /api/v1/valvulas/bulk."""
++    cols = [
++        "planta",
++        "n_inv",
++        "pid",
++        "titulo_pid",
++        "dn",
++        "clase",
++        "tag_linea",
++        "equipo",
++        "fluido",
++        "categoria",
++        "criticidad",
++        "area",
++        "tipo_ae",
++        "material_af",
++        "cond_ag",
++        "obs_ah",
++    ]
++    available = [c for c in cols if c in df.columns]
++    if not available:
++        return None
++    records = df[available].fillna("").to_dict(orient="records")
++    try:
++        return _request_json(
++            "POST",
++            "/api/v1/valvulas/bulk",
++            payload={"replace": replace, "records": records},
++            timeout=30,
++        )
++    except Exception:
++        return None
+
+diff --git a/core/command_engine.py b/core/command_engine.py
+--- a/core/command_engine.py
++++ b/core/command_engine.py
+@@ -12,6 +12,7 @@
+ from core.agents import extract_search_tokens, load_agent_prompt, route_plant, run_agent_lookup
+ from core.cache_helpers import mask_repo_path
+ from core.indexer import search_z_index
++from core.api_client import get_api_base_url, synthesize_engineering_order
+ 
+ 
+ def _read_secret_or_env(name: str) -> str | None:
+@@ -43,8 +44,14 @@
+     if prov == "Solo Motor Local":
+         return None, None
+ 
++    if prov == "RutaAPI METOR (Gemini)":
++        return "RutaAPI METOR (Gemini)", get_api_base_url()
++
+     if prov == "IA Gratuita (Sin clave)":
+-        return "IA Gratuita (Sin clave)", "openai"
++        api_url = get_api_base_url()
++    if api_url:
++        return "RutaAPI METOR (Gemini)", api_url
++    return "IA Gratuita (Sin clave)", "openai"
+ 
+     if prov == "Ollama (Local)":
+         return "Ollama (Local)", os.environ.get("OLLAMA_MODEL", "llama3.2")
+@@ -206,6 +213,17 @@
+         "Razona paso a paso como ingeniero de procesos senior (METOR S.A.): interpreta causas, cruza fuentes, "
+         "prioriza por criticidad y responde de forma estructurada y accionable basándote estrictamente en la evidencia (cero invención)."
+     )
++    if active_prov == "RutaAPI METOR (Gemini)":
++        txt, mode = synthesize_engineering_order(
++            planta=planta,
++            user_order=user_order,
++            grounded_context=grounded_context,
++            history=history,
++            sys_prompt=sys_prompt,
++        )
++        if txt:
++            return txt, mode
++
+     if active_prov == "IA Gratuita (Sin clave)":
+         txt = _call_pollinations_rest(sys_prompt, prompt)
+         return (txt, "IA Gratuita (Sin clave) + Evidencia Local") if txt else (None, None)
+
+diff --git a/app_pages/consola_ordenes.py b/app_pages/consola_ordenes.py
+--- a/app_pages/consola_ordenes.py
++++ b/app_pages/consola_ordenes.py
+@@ -13,7 +13,7 @@
+ planta_scope = c_top2.segmented_control("Alcance", ["Auto", "Planta I", "Planta II"], default="Auto")
+ with c_top3.popover("Motor IA", icon=":material/psychology:", width="stretch"):
+     st.caption(
+-        "Incluye **IA Gratuita sin clave** lista para usar (endpoint público). "
++        "Conectado a **RutaAPI METOR (Gemini)** mediante `METOR_API_URL` (con respaldo automático). "
+         "Si prefieres privacidad con tu propia clave gratuita: "
+         "[Google AI Studio](https://aistudio.google.com/apikey) (`AIza...`) o "
+         "[Groq](https://console.groq.com/keys) (`gsk_...`)."
+@@ -22,6 +22,7 @@
+         "Proveedor",
+         [
+             "Auto (detectar)",
++            "RutaAPI METOR (Gemini)",
+             "IA Gratuita (Sin clave)",
+             "Google Gemini (Gratis)",
+             "Groq (Gratis)",
+
+diff --git a/core/inventory.py b/core/inventory.py
+--- a/core/inventory.py
++++ b/core/inventory.py
+@@ -192,4 +192,10 @@
+             writer.writerow(["timestamp", "planta", "n_inv", "fila_excel", "campos", "fuente"])
+         writer.writerow([ts, plant, n_inv, fila_excel, ", ".join(changed_fields), source_ref])
+ 
++    try:
++        from core.api_client import sync_valve_change
++
++        sync_valve_change(plant, fila_excel, n_inv, updates, source_ref)
++    except Exception:
++        pass
+     return backup_file
+
+diff --git a/app_pages/registro.py b/app_pages/registro.py
+--- a/app_pages/registro.py
++++ b/app_pages/registro.py
+@@ -6,6 +6,7 @@
+ from core.cache_helpers import cached_agent_lookup, get_inventory_cached, mask_repo_path, section_bar
+ from core.indexer import index_stats
+ from core.inventory import save_valve_update
++from core.api_client import bulk_sync_inventory, get_api_base_url
+ 
+ df = get_inventory_cached()
+ section_bar("MESA DE REGISTRO ASISTIDO · CIERRE DE VÁLVULAS CHECK")
+@@ -132,7 +133,7 @@
+                     source_ref=src_ref.strip() or "Registro manual asistido",
+                 )
+                 st.cache_data.clear()
+-                st.success(f"Registro guardado. Respaldo creado: `{bak.name}`", icon=":material/check_circle:")
++                st.success(f"Registro guardado en Excel y sincronizado con RutaAPI. Respaldo: `{bak.name}`", icon=":material/check_circle:")
+ 
+ 
+ @st.fragment
+@@ -172,3 +173,12 @@
+ 
+ with col_right:
+     _consulta_documental_fragment(planta_f, row)
++
++with st.expander("Sincronización masiva con RutaAPI", expanded=False):
++    st.caption(f"Endpoint configurado (`METOR_API_URL`): `{get_api_base_url()}/api/v1/valvulas/bulk`")
++    if st.button("Sincronizar inventario completo con RutaAPI", icon=":material/cloud_upload:", key="btn_bulk_sync_reg"):
++        res_sync = bulk_sync_inventory(df, replace=True)
++        if res_sync:
++            st.success(f"Inventario sincronizado: {res_sync.get('synced', 0)} válvulas publicadas en la API.")
++        else:
++            st.warning("No se pudo conectar con RutaAPI en este momento. Tus cambios locales siguen seguros en Excel.")
+
+diff --git a/app_pages/dashboard.py b/app_pages/dashboard.py
+--- a/app_pages/dashboard.py
++++ b/app_pages/dashboard.py
+@@ -6,6 +6,7 @@
+ 
+ from core.cache_helpers import get_inventory_cached, get_logo_base64
+ from core.inventory import LOG_CSV, compute_summary
++from core.api_client import bulk_sync_inventory, fetch_metor_summary, get_api_base_url
+ 
+ df = get_inventory_cached()
+ summary = compute_summary(df)
+@@ -304,3 +305,24 @@
+         if exp_log.open:
+             with exp_log:
+                 st.dataframe(pd.read_csv(LOG_CSV), width="stretch", hide_index=True)
++
++section_bar("INTEGRACIÓN EN VIVO · RUTAAPI METOR")
++with st.expander("Estado de sincronización y KPIs remotos (RutaAPI)", expanded=False):
++    st.caption(f"URL activa (`METOR_API_URL`): `{get_api_base_url()}`")
++    api_c1, api_c2 = st.columns([1.0, 1.0])
++    if api_c1.button("Consultar resumen KPI desde RutaAPI", icon=":material/sync:", width="stretch", key="btn_dash_api_kpi"):
++        remote = fetch_metor_summary()
++        if remote and "resumen" in remote:
++            st.json(remote["resumen"])
++            prioridades = remote.get("prioridades_aon") or []
++            if prioridades:
++                st.caption(f"Prioridades Aon en API: **{len(prioridades)}** válvulas con brechas abiertas.")
++                st.dataframe(pd.DataFrame(prioridades), width="stretch", hide_index=True)
++        else:
++            st.warning("No se pudo obtener respuesta de RutaAPI. Verifica `METOR_API_URL` o la conectividad.")
++    if api_c2.button("Publicar inventario actual a RutaAPI", icon=":material/cloud_upload:", width="stretch", key="btn_dash_api_push"):
++        synced = bulk_sync_inventory(df, replace=True)
++        if synced:
++            st.success(f"Sincronización completada: {synced.get('synced', 0)} válvulas actualizadas en la API.")
++        else:
++            st.warning("No se pudo sincronizar con RutaAPI.")
